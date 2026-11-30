@@ -1,36 +1,31 @@
 #!/usr/bin/env python3
-"""Builds ScarlettPort's runtime, and the VIctory and XCL trees PortWatch VI rates as playable
-enough, for SixLauncher.
+"""Builds SixLauncher's two backends for Windows: ScarlettPort (AMD and other cards) and
+VIctory-NVIDIA (NVIDIA cards). SixLauncher picks between them by the player's graphics card.
 
 Railway runs this every 3 hours (railway.json). Each run:
 
- 1. reads PortWatch VI's tracker and scores every effort the way the site does (0-100);
- 2. keeps the efforts with public code scoring MIN_SCORE (59) or more, best first, plus the
-    PINNED repositories (ScarlettPort, the default), which PortWatch VI does not track;
- 3. for each, finds what it is from its default branch: a VIctory tree (apps/victory/Cargo.toml)
-    or an XCL tree (crates/xcl/Cargo.toml) or ScarlettPort (engine/apps/scarlett/Cargo.toml);
-    anything else, archived or gone, is skipped;
- 4. builds the newest commit for Windows with cargo-xwin (x86_64-pc-windows-msvc), as the
+ 1. takes the two repositories in BUILT, SixLauncher/ScarlettPort and SixLauncher/VIctory-NVIDIA
+    (SixLauncher's fork of trustno1-coder's), and nothing else;
+ 2. for each, finds what it is from its default branch: a VIctory tree (apps/victory/Cargo.toml)
+    or ScarlettPort (engine/apps/scarlett/Cargo.toml); anything else, archived or gone, is
+    skipped;
+ 3. builds the newest commit for Windows with cargo-xwin (x86_64-pc-windows-msvc), as the
     unprivileged `build` user and without any of this service's secrets in its environment;
     a repository and commit already published is not rebuilt;
- 5. scans the result on VirusTotal (virustotal-scan.py); a flagged build is not published;
- 6. publishes each build as a .tar.gz on the `runtimes` release of GITHUB_REPOSITORY, then
+ 4. scans the result on VirusTotal (virustotal-scan.py); a flagged build is not published;
+ 5. publishes each build as a .tar.gz on the `runtimes` release of GITHUB_REPOSITORY, then
     the manifests, then deletes the archives the new manifests no longer name.
 
-Two manifests: runtimes-v2.json lists every build, ScarlettPort's included, with `scarlett` and
-`recommended: "scarlett"` (the default backend). runtimes.json keeps the shape launchers before
-ScarlettPort read (schema 1): VIctory and XCL only, because they refuse a manifest naming a
-family they do not know. In both, `victory`, `xcl` (and `scarlett`) are the best build of each
-family, and `builds` lists every published build with its score.
+Two manifests: runtimes-v2.json lists every build, with `scarlett`, `victory` and
+`recommended: "scarlett"`. runtimes.json keeps the shape launchers before ScarlettPort read
+(schema 1): VIctory only, because they refuse a manifest naming a family they do not know.
 
 Environment:
   GITHUB_TOKEN        token with contents:write on GITHUB_REPOSITORY (required unless DRY_RUN)
   GITHUB_REPOSITORY   where the release lives (default SixLauncher/builder)
   VT_API_KEY          VirusTotal key; without it builds are published as "skipped"
-  MIN_SCORE           59
   MAX_NEW_BUILDS      at most this many builds compiled per run (default 4)
   BUILD_TIMEOUT       seconds per build (default 3600)
-  TRACKER_URL         PortWatch VI's tracker.json
   WORK_DIR            the build user's scratch space (default /work)
   OUT_DIR             root-only output: staged builds, archives (default /var/lib/vilauncher-builder)
   DRY_RUN=1           build and scan, but publish nothing (prints runtimes.json)
@@ -54,11 +49,9 @@ import urllib.request
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TRACKER_URL = os.environ.get("TRACKER_URL", "https://raw.githubusercontent.com/4lwayz/portwatch-vi/main/data/tracker.json")
 REPO = os.environ.get("GITHUB_REPOSITORY", "SixLauncher/builder")
 TAG = os.environ.get("RELEASE_TAG", "runtimes")
 TOKEN = os.environ.get("GITHUB_TOKEN", "")
-MIN_SCORE = float(os.environ.get("MIN_SCORE", "59"))
 MAX_NEW = int(os.environ.get("MAX_NEW_BUILDS", "4"))
 BUILD_TIMEOUT = int(os.environ.get("BUILD_TIMEOUT", "3600"))
 WORK = os.environ.get("WORK_DIR", "/work")  # the build user's scratch space (sources)
@@ -110,101 +103,14 @@ def log(msg):
     print(f"[{datetime.datetime.now(datetime.timezone.utc):%H:%M:%S}] {msg}", flush=True)
 
 
-# -- scoring, as PortWatch VI and VILauncher's status.rs do it ------------------------------------
-
-def clamp01(v):
-    try:
-        v = float(v)
-    except (TypeError, ValueError):
-        return 0.0
-    if v != v or v in (float("inf"), float("-inf")):
-        return 0.0
-    return min(max(v, 0.0), 1.0)
-
-
-def stability_fraction(s):
-    if isinstance(s, (int, float)) and not isinstance(s, bool):
-        return clamp01(s)
-    return {"often": 0.25, "sometimes": 0.55, "rarely": 0.8, "stable": 1.0}.get(s, 0.0)
-
-
-def score(effort):
-    """The site's 0-100 score: a ladder up to Playable (50), then four quality tracks."""
-    g = effort.get("gta") or {}
-    gw = effort.get("groundwork") or {}
-    groundwork = (0.2 * clamp01(gw.get("loader")) + 0.28 * clamp01(gw.get("shaders"))
-                  + 0.32 * clamp01(gw.get("graphics")) + 0.2 * clamp01(gw.get("proven")))
-    value = 10.0 * groundwork
-    prev = value
-    reached = "groundwork"
-    for key, at in (("loads", 10.0), ("boots", 20.0), ("menu", 30.0), ("world", 40.0), ("playable", 50.0)):
-        v = clamp01(g.get(key))
-        if v >= 1.0:
-            value = prev = at
-            reached = key
-            continue
-        if v > 0.0:
-            value = max(value, prev + v * (at - prev))
-        break
-    if reached == "playable":
-        fps = g.get("fps") if isinstance(g.get("fps"), (int, float)) else 0.0
-        quality = (0.35 * clamp01(g.get("story")) + 0.25 * clamp01(g.get("render"))
-                   + 0.2 * clamp01(fps / 30.0) + 0.2 * stability_fraction(g.get("stability")))
-        value = 50.0 + quality * 50.0
-    return value
-
-
-def candidates(tracker, min_score):
-    """Efforts with a GitHub repository scoring at least min_score, best first."""
-    out = []
-    for e in tracker.get("efforts", []):
-        repo = (e.get("repo") or "").strip()
-        if not repo or e.get("nuked") or e.get("dmca"):
-            continue
-        s = round(score(e), 1)
-        if s >= min_score:
-            out.append({"repo": repo, "name": e.get("name") or e.get("id") or repo,
-                        "branch": e.get("branch") or "", "score": s})
-    out.sort(key=lambda c: (-c["score"], c["name"].lower()))
-    return out
-
-
-# Repositories followed by name. They get no pass: like every other, one is built only when
-# PortWatch VI lists it and it scores MIN_SCORE or more (the double check). The list adds what
-# the tracker does not say: `platform` marks a build made for one host (VILauncher on Linux
-# leaves "macos" builds out, VILauncher on macOS offers them).
-EXTRA = [
-    {"repo": "romainhedouin/VIctory-macOS", "name": "VIctory macOS (romainhedouin)", "platform": "macos"},
-    {"repo": "romainhedouin/VIctory-Belobug-AMD", "name": "Belobug AMD (romainhedouin)"},
-    {"repo": "avatarmanz/VIctory-7900XTX", "name": "AvatarManz"},
+# The only repositories the builder looks at: the two backends SixLauncher runs, built on every
+# run, in this order (the first is the default). VIctory-NVIDIA is SixLauncher's fork of
+# trustno1-coder/VIctory-NVIDIA (its own changes, such as the game window's modes).
+# `card`: the graphics cards SixLauncher picks the backend for (config.rs `backend_for`).
+BUILT = [
+    {"repo": "SixLauncher/ScarlettPort", "name": "ScarlettPort", "branch": "", "card": "amd"},
+    {"repo": "SixLauncher/VIctory-NVIDIA", "name": "VIctory-NVIDIA", "branch": "", "card": "nvidia"},
 ]
-
-
-# Built on every run whatever the tracker says: ScarlettPort is SixLauncher's default backend and
-# PortWatch VI does not track it, so it cannot pass the double check. No score; listed first.
-PINNED = [
-    {"repo": "SixLauncher/ScarlettPort", "name": "ScarlettPort", "branch": "", "score": None, "pinned": True},
-]
-
-
-def with_pinned(cands, pinned):
-    """The pinned repositories first, then the scored candidates (a pinned one listed by the
-    tracker too keeps its pinned place only)."""
-    have = {p["repo"].lower() for p in pinned}
-    return [dict(p) for p in pinned] + [c for c in cands if c["repo"].lower() not in have]
-
-
-def with_extras(cands, extras):
-    """The candidates with the extras' platform applied, and the extras still waiting for
-    PortWatch VI (not listed, or below the score)."""
-    by_repo = {x["repo"].lower(): x for x in extras}
-    out = []
-    for c in cands:
-        x = by_repo.get(c["repo"].lower())
-        out.append(dict(c, platform=x["platform"]) if x and x.get("platform") else c)
-    have = {c["repo"].lower() for c in cands}
-    waiting = [x for x in extras if x["repo"].lower() not in have]
-    return out, waiting
 
 
 def archive_name(family, repo, commit):
@@ -267,7 +173,7 @@ def inspect(cand):
             family = fam
             break
     if not family:
-        return None, f"no build recipe on {branch} (not a VIctory or XCL tree)"
+        return None, f"no build recipe on {branch} (not a VIctory or ScarlettPort tree)"
     commit = (gh_opt(f"repos/{repo}/commits/{urllib.parse.quote(branch)}") or {}).get("sha", "")
     if not SHA_RE.match(commit):
         return None, f"could not read the newest commit of {branch}"
@@ -280,9 +186,9 @@ def release():
         return rel
     return gh(f"repos/{REPO}/releases", method="POST", data=json.dumps({
         "tag_name": TAG, "name": "Runtimes (every 3 h)", "prerelease": True,
-        "body": "victory.exe and xcl.exe built by vilauncher-builder (Railway) from the PortWatch VI efforts "
-                f"scoring {MIN_SCORE:g} or more, with their VirusTotal results. VILauncher installs them from "
-                "Compatibilidade > Atualizar runtime."}).encode(), headers={"Content-Type": "application/json"})
+        "body": "scarlett.exe (ScarlettPort, AMD and other cards) and victory.exe (VIctory-NVIDIA, NVIDIA "
+                "cards) built by SixLauncher's builder (Railway), with their VirusTotal results. SixLauncher "
+                "installs the one for the player's card."}).encode(), headers={"Content-Type": "application/json"})
 
 
 def previous_manifest(rel):
@@ -562,26 +468,16 @@ def main():
         sys.exit("GITHUB_TOKEN is not set (or set DRY_RUN=1)")
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(OUT, mode=0o700, exist_ok=True)
-    tracker = json.loads(http(TRACKER_URL, raw=True, headers={"Accept": "application/json"}))
     rel = release()
     prev = previous_manifest(rel)
     published = {(b.get("repo"), b.get("commit")): b for b in prev.get("builds", []) if b.get("file")}
     asset_names = {a["name"] for a in (rel or {}).get("assets", [])}
 
-    cands = candidates(tracker, MIN_SCORE)
-    log(f"{len(cands)} efforts with public code score {MIN_SCORE:g} or more: "
-        + ", ".join(f"{c['name']} ({c['score']})" for c in cands))
-    cands, waiting = with_extras(cands, EXTRA)
-    cands = with_pinned(cands, PINNED)
-    if waiting:
-        log("waiting for PortWatch VI to list them at " + f"{MIN_SCORE:g} or more: "
-            + ", ".join(x["repo"] for x in waiting))
+    cands = [dict(c) for c in BUILT]
     notes, builds, new_files = [], [], []
     built = 0
     for c in cands:
-        note = {"repo": c["repo"], "name": c["name"], "score": c["score"], "family": None}
-        if c.get("pinned"):
-            note["pinned"] = True
+        note = {"repo": c["repo"], "name": c["name"], "family": None, "card": c["card"]}
         notes.append(note)
         try:
             found, why = inspect(c)
@@ -595,7 +491,7 @@ def main():
         note["family"] = family
         old = published.get((c["repo"], commit))
         if old and old["file"] in asset_names:
-            builds.append(dict(old, score=c["score"], effort=c["name"], platform=c.get("platform"), pinned=bool(c.get("pinned"))))
+            builds.append(dict(old, effort=c["name"], card=c["card"]))
             note["result"] = f"unchanged ({branch} @ {commit[:12]})"
             log(f"{c['name']}: {commit[:12]} already published")
             continue
@@ -603,7 +499,7 @@ def main():
             note["result"] = f"waits for the next run (at most {MAX_NEW} builds per run)"
             keep = next((b for b in prev.get("builds", []) if b.get("repo") == c["repo"] and b["file"] in asset_names), None)
             if keep:
-                builds.append(dict(keep, score=c["score"], effort=c["name"], platform=c.get("platform"), pinned=bool(c.get("pinned"))))
+                builds.append(dict(keep, effort=c["name"], card=c["card"]))
             continue
         built += 1
         src = os.path.join(WORK, "src")
@@ -628,8 +524,7 @@ def main():
             sha, size = pack(stage, path)
             new_files.append(path)
             builds.append({"family": family, "file": file, "sha256": sha, "size": size, "commit": commit,
-                           "repo": c["repo"], "effort": c["name"], "score": c["score"], "virustotal": vt,
-                           "platform": c.get("platform"), "pinned": bool(c.get("pinned"))})
+                           "repo": c["repo"], "effort": c["name"], "virustotal": vt, "card": c["card"]})
             note["result"] = f"built ({branch} @ {commit[:12]}, VirusTotal {vt.get('verdict')})"
             if vt.get("dropped"):
                 note["result"] += "; without " + ", ".join(d["name"] for d in vt["dropped"]) + " (flagged)"
@@ -639,7 +534,7 @@ def main():
             log(f"{c['name']}: build failed\n{e}")
             keep = next((b for b in prev.get("builds", []) if b.get("repo") == c["repo"] and b["file"] in asset_names), None)
             if keep:
-                builds.append(dict(keep, score=c["score"], effort=c["name"], platform=c.get("platform"), pinned=bool(c.get("pinned"))))
+                builds.append(dict(keep, effort=c["name"], card=c["card"]))
                 note["result"] += f"; keeping {keep['commit'][:12]}"
         finally:
             shutil.rmtree(src, ignore_errors=True)
@@ -668,27 +563,22 @@ def main():
 
 def manifests(builds, notes, now):
     """(runtimes-v2.json, runtimes.json) for these builds and candidate notes."""
-    # Pinned builds first (the default), then scored builds best first, then the extras the
-    # tracker does not score.
-    builds = sorted(builds, key=lambda b: (not b.get("pinned"), -(b["score"] if b.get("score") is not None else -1)))
-    # The default of each family (and what launchers without the list take) is never a build
-    # made for one host only.
-    general = [b for b in builds if not b.get("platform")]
-    best = {fam: next((b for b in general if b["family"] == fam), None) for fam in FAMILIES}
+    # In BUILT's order: ScarlettPort (the default) first.
+    order = {c["repo"].lower(): i for i, c in enumerate(BUILT)}
+    builds = sorted(builds, key=lambda b: order.get((b.get("repo") or "").lower(), len(order)))
+    best = {fam: next((b for b in builds if b["family"] == fam), None) for fam in FAMILIES}
     base = {
         "schema": 1,
         "published_at": now,
         "run_url": f"https://github.com/{REPO}/releases/tag/{TAG}",
-        "min_score": MIN_SCORE,
     }
     v2 = dict(base, victory=best["victory"], xcl=best["xcl"], scarlett=best["scarlett"],
-              recommended=general[0]["family"] if general else None, builds=builds,
+              recommended=builds[0]["family"] if builds else None, builds=builds,
               candidates=[dict(n, result=n.get("result", "")) for n in notes])
     old = [b for b in builds if b["family"] in LEGACY]
-    old_general = [b for b in old if not b.get("platform")]
     v1 = dict(base, victory=best["victory"], xcl=best["xcl"],
-              recommended=old_general[0]["family"] if old_general else None, builds=old,
-              candidates=[dict(n, result=n.get("result", "")) for n in notes if n.get("family") in LEGACY + (None,) and not n.get("pinned")])
+              recommended=old[0]["family"] if old else None, builds=old,
+              candidates=[dict(n, result=n.get("result", "")) for n in notes if n.get("family") in LEGACY])
     return v2, v1
 
 
