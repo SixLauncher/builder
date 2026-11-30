@@ -8,7 +8,7 @@ import build  # noqa: E402
 class Built(unittest.TestCase):
     def test_the_two_backends(self):
         self.assertEqual([(c["repo"], c["card"]) for c in build.BUILT],
-                         [("SixLauncher/ScarlettPort", "amd"), ("SixLauncher/VIctory-NVIDIA", "nvidia")])
+                         [("SixLauncher/VIctory-NVIDIA", "nvidia"), ("SixLauncher/VIctory-AMD", "amd")])
         self.assertTrue(all(build.REPO_RE.match(c["repo"]) for c in build.BUILT))
 
     def test_archive_name_is_plain(self):
@@ -16,14 +16,23 @@ class Built(unittest.TestCase):
         self.assertEqual(name, "victory-sixlauncher-victory-nvidia-41adb55167fa.tar.gz")
         self.assertTrue(all(c.isalnum() or c in "._-" for c in name))
 
-    def test_manifests_put_scarlettport_first(self):
-        builds = [{"family": "victory", "file": "v.tar.gz", "repo": "SixLauncher/VIctory-NVIDIA"},
-                  {"family": "scarlett", "file": "s.tar.gz", "repo": "SixLauncher/ScarlettPort"}]
+    def test_manifests_put_nvidia_first_and_say_the_card(self):
+        builds = [{"family": "victory", "file": "a.tar.gz", "repo": "SixLauncher/VIctory-AMD", "card": "amd"},
+                  {"family": "victory", "file": "n.tar.gz", "repo": "SixLauncher/VIctory-NVIDIA", "card": "nvidia"}]
         v2, v1 = build.manifests(builds, [], "now")
-        self.assertEqual([b["family"] for b in v2["builds"]], ["scarlett", "victory"])
-        self.assertEqual((v2["recommended"], v2["victory"]["file"]), ("scarlett", "v.tar.gz"))
+        self.assertEqual([b["card"] for b in v2["builds"]], ["nvidia", "amd"])
+        self.assertEqual((v2["recommended"], v2["victory"]["file"]), ("victory", "n.tar.gz"))
         self.assertNotIn("min_score", v2)
-        self.assertEqual([b["family"] for b in v1["builds"]], ["victory"])
+        self.assertEqual([b["card"] for b in v1["builds"]], ["nvidia", "amd"])
+
+    def test_a_run_with_no_new_commit_publishes_nothing(self):
+        b = [{"repo": "SixLauncher/VIctory-NVIDIA", "commit": "c1", "file": "n.tar.gz", "card": "nvidia"},
+             {"repo": "SixLauncher/VIctory-AMD", "commit": "c2", "file": "a.tar.gz", "card": "amd"}]
+        self.assertTrue(build.unchanged(b, {"builds": [dict(x, sha256="s") for x in b]}))
+        moved = [dict(b[0], commit="c3", file="n2.tar.gz"), b[1]]
+        self.assertFalse(build.unchanged(moved, {"builds": b}), "a new commit")
+        self.assertFalse(build.unchanged(b, {"builds": b[:1]}), "a build added")
+        self.assertFalse(build.unchanged([], {}), "nothing at all is published, not kept")
 
 
 class Supplied(unittest.TestCase):

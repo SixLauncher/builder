@@ -6,7 +6,7 @@
   },
   "deploy": {
     "startCommand": "python3 -I /app/builder/build.py",
-    "cronSchedule": "0 */3 * * *",
+    "cronSchedule": "*/10 * * * *",
     "restartPolicyType": "NEVER"
   }
 }

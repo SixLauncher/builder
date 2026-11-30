@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Builds SixLauncher's two backends for Windows: ScarlettPort (AMD and other cards) and
-VIctory-NVIDIA (NVIDIA cards). SixLauncher picks between them by the player's graphics card.
+"""Builds SixLauncher's two VIctory backends for Windows: VIctory-NVIDIA (NVIDIA cards) and
+VIctory-AMD (AMD cards). SixLauncher picks between them by the player's graphics card.
 
-Railway runs this every 3 hours (railway.json). Each run:
+Railway runs this every 10 minutes (railway.json); a run where neither repository has a new
+commit builds and publishes nothing, so a change is built within minutes of its push. Each run:
 
- 1. takes the two repositories in BUILT, SixLauncher/ScarlettPort and SixLauncher/VIctory-NVIDIA
-    (SixLauncher's fork of trustno1-coder's), and nothing else;
- 2. for each, finds what it is from its default branch: a VIctory tree (apps/victory/Cargo.toml)
-    or ScarlettPort (engine/apps/scarlett/Cargo.toml); anything else, archived or gone, is
-    skipped;
+ 1. takes the two repositories in BUILT, SixLauncher/VIctory-NVIDIA and SixLauncher/VIctory-AMD,
+    and nothing else;
+ 2. for each, finds what it is from its default branch: a VIctory tree (apps/victory/Cargo.toml);
+    anything else, archived or gone, is skipped;
  3. builds the newest commit for Windows with cargo-xwin (x86_64-pc-windows-msvc), as the
     unprivileged `build` user and without any of this service's secrets in its environment;
-    a repository and commit already published is not rebuilt;
+    a repository and commit already published is not rebuilt, and when no build is new and the
+    published builds are the same, nothing is uploaded at all;
  4. scans the result on VirusTotal (virustotal-scan.py); a flagged build is not published;
  5. publishes each build as a .tar.gz on the `runtimes` release of GITHUB_REPOSITORY, then
     the manifests, then deletes the archives the new manifests no longer name.
 
-Two manifests: runtimes-v2.json lists every build, with `scarlett`, `victory` and
-`recommended: "scarlett"`. runtimes.json keeps the shape launchers before ScarlettPort read
-(schema 1): VIctory only, because they refuse a manifest naming a family they do not know.
+Two manifests: runtimes-v2.json lists every build, each with the `card` it is for (`nvidia`,
+`amd`); `victory` names the first. runtimes.json keeps the shape older launchers read (schema 1).
 
 Environment:
   GITHUB_TOKEN        token with contents:write on GITHUB_REPOSITORY (required unless DRY_RUN)
@@ -81,36 +81,35 @@ FAMILIES = {
     # family: (file that marks the tree, cargo package, exe, commit file, label, --locked)
     "victory": ("apps/victory/Cargo.toml", "victory", "victory.exe", "VICTORY_COMMIT.txt", "VIctory", True),
     "xcl": ("crates/xcl/Cargo.toml", "xcl", "xcl.exe", "XCL_COMMIT.txt", "xcl", False),
-    "scarlett": ("engine/apps/scarlett/Cargo.toml", "scarlett", "scarlett.exe", "SCARLETT_COMMIT.txt", "ScarlettPort", True),
 }
 # Where a family's cargo workspace is in its repository (the root when not listed), and the
-# features its release build turns on (ScarlettPort's release.yml: diagnostics).
-WORKSPACE = {"scarlett": "engine"}
-FEATURES = {"scarlett": ["diagnostics"]}
-# Families launchers before ScarlettPort know: the only ones runtimes.json may name.
+# features its release build turns on.
+WORKSPACE = {}
+FEATURES = {}
+# Families older launchers know: the only ones runtimes.json may name.
 LEGACY = ("victory", "xcl")
-
-# The D3D12 Agility SDK ScarlettPort's runtime loads from D3D12\ beside it (D3D12SDKVersion 614):
-# Microsoft's NuGet package, pinned by version and SHA-256.
-AGILITY = {
-    "url": "https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.614.1",
-    "sha256": "9880aa91602dd51dd6cf7911a2bca7a2323513b15338573cde014b3356eeaff2",
-    "dlls": ("D3D12Core.dll", "d3d12SDKLayers.dll"),
-}
 
 
 def log(msg):
     print(f"[{datetime.datetime.now(datetime.timezone.utc):%H:%M:%S}] {msg}", flush=True)
 
 
-# The only repositories the builder looks at: the two backends SixLauncher runs, built on every
-# run, in this order (the first is the default). VIctory-NVIDIA is SixLauncher's fork of
-# trustno1-coder/VIctory-NVIDIA (its own changes, such as the game window's modes).
-# `card`: the graphics cards SixLauncher picks the backend for (config.rs `backend_for`).
+# The only repositories the builder looks at: the two VIctory backends SixLauncher runs, in this
+# order (the first is the default). VIctory-NVIDIA is SixLauncher's fork of
+# trustno1-coder/VIctory-NVIDIA; VIctory-AMD SixLauncher's AMD Radeon fork. ScarlettPort is no
+# longer built (2026-11-30).
+# `card`: the graphics cards SixLauncher installs the build for.
 BUILT = [
-    {"repo": "SixLauncher/ScarlettPort", "name": "ScarlettPort", "branch": "", "card": "amd"},
     {"repo": "SixLauncher/VIctory-NVIDIA", "name": "VIctory-NVIDIA", "branch": "", "card": "nvidia"},
+    {"repo": "SixLauncher/VIctory-AMD", "name": "VIctory-AMD", "branch": "", "card": "amd"},
 ]
+
+
+def unchanged(builds, prev):
+    """No build to publish differs from the published ones (same repositories, commits and
+    files, in the same order): the run has nothing to upload."""
+    key = lambda bs: [(b.get("repo"), b.get("commit"), b.get("file"), b.get("card")) for b in bs]
+    return bool(builds) and key(builds) == key(prev.get("builds", []))
 
 
 def archive_name(family, repo, commit):
@@ -173,7 +172,7 @@ def inspect(cand):
             family = fam
             break
     if not family:
-        return None, f"no build recipe on {branch} (not a VIctory or ScarlettPort tree)"
+        return None, f"no build recipe on {branch} (not a VIctory tree)"
     commit = (gh_opt(f"repos/{repo}/commits/{urllib.parse.quote(branch)}") or {}).get("sha", "")
     if not SHA_RE.match(commit):
         return None, f"could not read the newest commit of {branch}"
@@ -185,10 +184,10 @@ def release():
     if rel or DRY_RUN:
         return rel
     return gh(f"repos/{REPO}/releases", method="POST", data=json.dumps({
-        "tag_name": TAG, "name": "Runtimes (every 3 h)", "prerelease": True,
-        "body": "scarlett.exe (ScarlettPort, AMD and other cards) and victory.exe (VIctory-NVIDIA, NVIDIA "
-                "cards) built by SixLauncher's builder (Railway), with their VirusTotal results. SixLauncher "
-                "installs the one for the player's card."}).encode(), headers={"Content-Type": "application/json"})
+        "tag_name": TAG, "name": "Runtimes", "prerelease": True,
+        "body": "victory.exe of VIctory-NVIDIA (NVIDIA cards) and of VIctory-AMD (AMD cards), built by "
+                "SixLauncher's builder (Railway) when either repository changes, with their VirusTotal "
+                "results. SixLauncher installs the one for the player's card."}).encode(), headers={"Content-Type": "application/json"})
 
 
 def previous_manifest(rel):
@@ -316,7 +315,6 @@ def build_tree(family, src):
 REQUIRED = {
     "victory": {"victory.exe", "dxcompiler.dll", "dxil.dll"},
     "xcl": {"xcl.exe", "dxcompiler.dll", "dxil.dll", "opus.dll"},
-    "scarlett": {"scarlett.exe", "D3D12/D3D12Core.dll", "D3D12/d3d12SDKLayers.dll"},
 }
 
 
@@ -360,28 +358,6 @@ def dxc():
     return _dxc
 
 
-_agility = {}
-
-
-def agility():
-    """The Agility SDK package unpacked once per run, after its SHA-256 is checked."""
-    if not _agility:
-        data = http(AGILITY["url"], raw=True, timeout=600, headers={"Accept": "*/*"})
-        got = hashlib.sha256(data).hexdigest()
-        if got != AGILITY["sha256"]:
-            raise RuntimeError(f"{AGILITY['url']}: SHA-256 {got}, expected {AGILITY['sha256']}")
-        d = os.path.join(OUT, "agility")
-        shutil.rmtree(d, ignore_errors=True)
-        os.makedirs(d)
-        path = os.path.join(d, "agility.nupkg")
-        with open(path, "wb") as f:
-            f.write(data)
-        with zipfile.ZipFile(path) as z:
-            z.extractall(os.path.join(d, "x"))
-        _agility.update(dir=os.path.join(d, "x"), version=f"D3D12 Agility SDK {AGILITY['url'].rsplit('/', 1)[-1]}")
-    return _agility
-
-
 def opus_dll():
     """opus.dll, built once by the image (Dockerfile) with clang-cl against the same SDK."""
     path = os.environ.get("OPUS_DLL", "/opt/opus/bin/opus.dll")
@@ -410,16 +386,6 @@ def collect(family, repo, commit, src, out_dir, stage):
             shutil.copy2(os.path.join(top, "LICENSE"), os.path.join(lic, f"{label}-LICENSE.txt"))
             break
     lines = [f"{label} {commit}", f"repo {repo}"]
-    if family == "scarlett":
-        a = agility()
-        d3d12 = os.path.join(stage, "D3D12")
-        os.makedirs(d3d12)
-        for dll in AGILITY["dlls"]:
-            shutil.copy2(os.path.join(a["dir"], "build", "native", "bin", "x64", dll), d3d12)
-        for name in ("LICENSE.txt", "LICENSE-CODE.txt"):
-            if os.path.isfile(os.path.join(a["dir"], name)):
-                shutil.copy2(os.path.join(a["dir"], name), os.path.join(lic, f"Agility-{name}"))
-        lines.append(a["version"])
     if family in ("xcl", "victory"):
         # VIctory-NVIDIA compiles its two-plane composer (the title's menus, loading screens and
         # HUD over the picture) with DXC: without dxcompiler.dll beside victory.exe only the base
@@ -545,6 +511,9 @@ def main():
 
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     v2, v1 = manifests(builds, notes, now)
+    if not new_files and not DRY_RUN and unchanged(v2["builds"], prev):
+        log("no repository changed: nothing published")
+        return
     paths = []
     for name, manifest in (("runtimes-v2.json", v2), ("runtimes.json", v1)):
         paths.append(os.path.join(OUT, name))
@@ -567,7 +536,7 @@ def main():
 
 def manifests(builds, notes, now):
     """(runtimes-v2.json, runtimes.json) for these builds and candidate notes."""
-    # In BUILT's order: ScarlettPort (the default) first.
+    # In BUILT's order: VIctory-NVIDIA (the default) first.
     order = {c["repo"].lower(): i for i, c in enumerate(BUILT)}
     builds = sorted(builds, key=lambda b: order.get((b.get("repo") or "").lower(), len(order)))
     best = {fam: next((b for b in builds if b["family"] == fam), None) for fam in FAMILIES}
@@ -576,7 +545,7 @@ def manifests(builds, notes, now):
         "published_at": now,
         "run_url": f"https://github.com/{REPO}/releases/tag/{TAG}",
     }
-    v2 = dict(base, victory=best["victory"], xcl=best["xcl"], scarlett=best["scarlett"],
+    v2 = dict(base, victory=best["victory"], xcl=best["xcl"],
               recommended=builds[0]["family"] if builds else None, builds=builds,
               candidates=[dict(n, result=n.get("result", "")) for n in notes])
     old = [b for b in builds if b["family"] in LEGACY]
