@@ -314,7 +314,7 @@ def build_tree(family, src):
 # Any other program a project builds (DexNom's victory-play.exe, victory-warm.exe) is an extra:
 # flagged, it is taken out of the archive and the rest is published.
 REQUIRED = {
-    "victory": {"victory.exe"},
+    "victory": {"victory.exe", "dxcompiler.dll", "dxil.dll"},
     "xcl": {"xcl.exe", "dxcompiler.dll", "dxil.dll", "opus.dll"},
     "scarlett": {"scarlett.exe", "D3D12/D3D12Core.dll", "D3D12/d3d12SDKLayers.dll"},
 }
@@ -420,18 +420,22 @@ def collect(family, repo, commit, src, out_dir, stage):
             if os.path.isfile(os.path.join(a["dir"], name)):
                 shutil.copy2(os.path.join(a["dir"], name), os.path.join(lic, f"Agility-{name}"))
         lines.append(a["version"])
-    if family == "xcl":
+    if family in ("xcl", "victory"):
+        # VIctory-NVIDIA compiles its two-plane composer (the title's menus, loading screens and
+        # HUD over the picture) with DXC: without dxcompiler.dll beside victory.exe only the base
+        # plane is shown.
         d = dxc()
         for dll in ("dxcompiler.dll", "dxil.dll"):
             shutil.copy2(os.path.join(d["dir"], "bin", "x64", dll), stage)
         for name in os.listdir(d["dir"]):
             if name.upper().startswith("LICENSE"):
                 shutil.copy2(os.path.join(d["dir"], name), os.path.join(lic, f"DXC-{name}.txt"))
+        lines.append(d["version"])
+    if family == "xcl":
         shutil.copy2(opus_dll(), os.path.join(stage, "opus.dll"))
         copying = os.environ.get("OPUS_COPYING", "/opt/opus/COPYING")
         if os.path.isfile(copying):
             shutil.copy2(copying, os.path.join(lic, "opus-COPYING.txt"))
-        lines.append(d["version"])
     with open(os.path.join(stage, commit_file), "w") as f:
         f.write("\n".join(lines) + "\n")
 
